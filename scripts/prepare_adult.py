@@ -1,16 +1,20 @@
 """Adult (Census Income). Target: income > 50K = 1."""
 NAME = "adult"
 URL = "https://raw.githubusercontent.com/jbrownlee/Datasets/master/adult-all.csv"
+SOURCE = URL
 
-# ---- shared steps: identical in all five scripts ----
-import json, os, sys, urllib.request
+# ---- shared steps: identical in all ten scripts ----
+import hashlib, json, os, sys, urllib.request
 import numpy as np
 import pandas as pd
+import sklearn
 from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import StandardScaler
 
 SEED = 332            # fixed random seed for the frozen split
 TEST_FRACTION = 0.30  # 30% frozen test set, stratified on y
+MAX_MISSING = 0.30    # a column with more than 30% missing (in the study pool) is dropped
+SAMPLE_SIZES = [50, 100, 200, 500, 1000, 2000]
+MIN_POSITIVES = 5     # Component B skips a sample with fewer than 5 positive cases
 OUT = sys.argv[1] if len(sys.argv) > 1 else "out"   # where outputs are written
 
 
@@ -23,45 +27,89 @@ def download(url, filename):
     return path
 
 
-def finish(name, X, y, log):
-    """X: numeric DataFrame of features. y: Series of 0/1. Standardise, check, save, split."""
-    X = X.astype(float).reset_index(drop=True)
+def finish(name, X, y, log, cat=()):
+    """X: DataFrame of features (may hold NaN; columns in `cat` are categorical).
+    y: 0/1 Series. Order of work: freeze the split first, then learn everything
+    (missing-value rule, medians, constant columns, means, sds) from the STUDY POOL
+    ONLY, and apply it to all rows. Writes the clean file, split file and log."""
+    X = X.reset_index(drop=True)
     y = pd.Series(y).astype(int).reset_index(drop=True)
+    assert set(y.unique()) <= {0, 1}, "y must contain only 0 and 1"
+    assert len(X) == len(y)
+    cat = list(cat)
+
+    # 1. frozen split: row positions in the file after any rows were dropped (0 = first row)
+    idx = np.arange(len(X))
+    pool_idx, test_idx = train_test_split(
+        idx, test_size=TEST_FRACTION, stratify=y, random_state=SEED, shuffle=True)
+    pool_idx = np.sort(pool_idx)
+    split = pd.DataFrame({"row_index": idx, "split": "pool"})
+    split.loc[test_idx, "split"] = "test"
+    os.makedirs(os.path.join(OUT, "splits"), exist_ok=True)
+    split.to_csv(os.path.join(OUT, "splits", f"{name}_split.csv"), index=False, lineterminator="\n")
+
     log["features_before_cleanup"] = int(X.shape[1])
 
-    # drop constant columns (they cannot be standardised)
-    const = [c for c in X.columns if X[c].nunique() < 2]
+    # 2. missing-value rule, measured on the pool: drop columns with more than 30% missing
+    miss_pool = X.iloc[pool_idx].isna().mean()
+    too_missing = miss_pool[miss_pool > MAX_MISSING]
+    log["columns_dropped_over_30pct_missing"] = {c: round(float(v), 4) for c, v in too_missing.items()}
+    X = X.drop(columns=list(too_missing.index))
+    cat = [c for c in cat if c in X.columns]
+    num = [c for c in X.columns if c not in cat]
+
+    # 3. numeric columns: fill the remaining gaps with the pool median
+    imputed = {}
+    for c in num:
+        n_na = int(X[c].isna().sum())
+        if n_na:
+            X[c] = X[c].fillna(X[c].iloc[pool_idx].median())
+            imputed[c] = n_na
+    log["numeric_cells_filled_with_pool_median"] = imputed
+    # categorical columns: a missing value becomes its own level, then one-hot (first level dropped)
+    miss_cat = {c: int(X[c].isna().sum()) for c in cat if X[c].isna().any()}
+    log["categorical_missing_made_a_level"] = miss_cat
+    for c in cat:
+        X[c] = X[c].astype(object).where(X[c].notna(), "missing").astype(str)
+    if cat:
+        before = X.shape[1]
+        X = pd.get_dummies(X, columns=cat, drop_first=True, dtype=float)
+        log["categorical_columns"] = cat
+        log["new_columns_from_categorical"] = int(X.shape[1] - (before - len(cat)))
+    X = X.astype(float)
+
+    # 4. drop columns that are constant in the pool (they cannot be standardised)
+    const = [c for c in X.columns if X.iloc[pool_idx][c].nunique() < 2]
     if const:
         X = X.drop(columns=const)
     log["constant_columns_dropped"] = const
 
-    # rename to f1..fk
-    log["feature_names_original"] = list(X.columns)
+    # 5. rename to f1..fk, standardise with the POOL mean and sd (population sd, ddof=0)
+    log["feature_names_original"] = [str(c) for c in X.columns]
     X.columns = [f"f{i}" for i in range(1, X.shape[1] + 1)]
+    mean = X.iloc[pool_idx].mean()
+    sd = X.iloc[pool_idx].std(ddof=0)
+    X = (X - mean) / sd
 
-    # standardise: mean 0, standard deviation 1 (population sd, as in sklearn StandardScaler)
-    X = pd.DataFrame(StandardScaler().fit_transform(X), columns=X.columns)
-
-    # final checks
-    assert set(y.unique()) <= {0, 1}, "y must contain only 0 and 1"
+    # 6. checks
     assert not X.isna().any().any() and not y.isna().any(), "no missing values allowed"
     assert all(np.issubdtype(t, np.number) for t in X.dtypes), "numeric features only"
-    assert np.allclose(X.mean(), 0, atol=1e-8) and np.allclose(X.std(ddof=0), 1, atol=1e-8)
+    P = X.iloc[pool_idx]
+    assert np.allclose(P.mean(), 0, atol=1e-8) and np.allclose(P.std(ddof=0), 1, atol=1e-8)
 
     data = X.copy()
     data["y"] = y
     os.makedirs(os.path.join(OUT, "prepared"), exist_ok=True)
-    data.to_csv(os.path.join(OUT, "prepared", f"{name}.csv"), index=False)
+    path = os.path.join(OUT, "prepared", f"{name}.csv")
+    data.to_csv(path, index=False, float_format="%.8f", lineterminator="\n")
+    with open(path, "rb") as fh:
+        md5 = hashlib.md5()
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            md5.update(block)
 
-    # frozen split: row positions in the prepared file (0 = first data row)
-    idx = np.arange(len(data))
-    pool_idx, test_idx = train_test_split(
-        idx, test_size=TEST_FRACTION, stratify=y, random_state=SEED, shuffle=True)
-    split = pd.DataFrame({"row_index": idx, "split": "pool"})
-    split.loc[test_idx, "split"] = "test"
-    os.makedirs(os.path.join(OUT, "splits"), exist_ok=True)
-    split.to_csv(os.path.join(OUT, "splits", f"{name}_split.csv"), index=False)
-
+    # 7. smallest of 50, 100, 200, 500, 1000, 2000 with at least 5 expected positives
+    prev_pool = float(y.iloc[pool_idx].mean())
+    feasible = [n for n in SAMPLE_SIZES if n <= len(pool_idx) and n * prev_pool >= MIN_POSITIVES]
     log.update({
         "dataset": name,
         "final_rows": int(len(data)),
@@ -71,13 +119,21 @@ def finish(name, X, y, log):
         "split_seed": SEED, "test_fraction": TEST_FRACTION,
         "pool_rows": int(len(pool_idx)), "test_rows": int(len(test_idx)),
         "test_prevalence": float(y.iloc[test_idx].mean()),
-        "pool_prevalence": float(y.iloc[pool_idx].mean()),
+        "pool_prevalence": prev_pool,
+        "expected_positives_by_sample_size": {str(n): round(n * prev_pool, 1) for n in SAMPLE_SIZES},
+        "smallest_feasible_sample_size": feasible[0] if feasible else None,
+        "split_file": f"splits/{name}_split.csv",
+        "md5_prepared_csv": md5.hexdigest(),
+        "versions": {"python": sys.version.split()[0], "numpy": np.__version__,
+                     "pandas": pd.__version__, "scikit-learn": sklearn.__version__},
     })
     os.makedirs(os.path.join(OUT, "logs"), exist_ok=True)
     with open(os.path.join(OUT, "logs", f"{name}_log.json"), "w") as f:
         json.dump(log, f, indent=2)
     print(f"{name}: rows={log['final_rows']} features={log['final_features']} "
-          f"prevalence={log['prevalence_y1']:.4f} seed={SEED}")
+          f"prevalence={log['prevalence_y1']:.4f} seed={SEED} md5={md5.hexdigest()} "
+          f"smallest_feasible_n={log['smallest_feasible_sample_size']}")
+# ---- end of shared steps ----
 
 
 cols = ["age", "workclass", "fnlwgt", "education", "education_num", "marital_status",
@@ -85,7 +141,7 @@ cols = ["age", "workclass", "fnlwgt", "education", "education_num", "marital_sta
         "hours_per_week", "native_country", "income"]
 df = pd.read_csv(download(URL, "adult-all.csv"), header=None, names=cols,
                  na_values="?", skipinitialspace=True)
-log = {"rows_raw": int(len(df)), "columns_raw": int(df.shape[1])}
+log = {"script": "scripts/prepare_adult.py", "source": SOURCE, "rows_raw": int(len(df)), "columns_raw": int(df.shape[1])}
 
 # target: >50K = 1, everything else 0 (already binary)
 y = df["income"].str.strip().str.rstrip(".").eq(">50K").astype(int)
